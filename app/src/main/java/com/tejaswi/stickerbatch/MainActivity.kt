@@ -40,7 +40,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,6 +62,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.tejaswi.stickerbatch.data.StickerPack
+import com.tejaswi.stickerbatch.data.PackNames
 import com.tejaswi.stickerbatch.data.StickerProcessor
 import com.tejaswi.stickerbatch.data.StickerRepository
 import kotlinx.coroutines.launch
@@ -159,6 +163,10 @@ private fun StickerBatchApp() {
     var isProcessing by remember { mutableStateOf(false) }
     var progress by remember { mutableIntStateOf(0) }
     var packToDelete by remember { mutableStateOf<StickerPack?>(null) }
+    var pendingFolderPackId by remember { mutableStateOf<String?>(null) }
+    var syncingPackId by remember { mutableStateOf<String?>(null) }
+    var syncProgress by remember { mutableIntStateOf(0) }
+    val existingNamedPack = packs.firstOrNull { PackNames.match(it.name, packName) }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -224,6 +232,67 @@ private fun StickerBatchApp() {
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(context, "WhatsApp could not be opened", Toast.LENGTH_LONG).show()
         }
+    }
+
+    fun performFolderSync(pack: StickerPack, folderUri: Uri) {
+        if (syncingPackId != null || isProcessing) return
+        scope.launch {
+            syncingPackId = pack.identifier
+            syncProgress = 0
+            runCatching {
+                processor.syncPackFromFolder(pack, folderUri) { done, _ ->
+                    scope.launch { syncProgress = done }
+                }
+            }.onSuccess { updated ->
+                packs = repository.loadPacks()
+                syncingPackId = null
+                syncProgress = 0
+                val result = snackbar.showSnackbar(
+                    message = "Synced ${updated.stickers.size} stickers from the folder",
+                    actionLabel = "Update WhatsApp"
+                )
+                if (result == SnackbarResult.ActionPerformed) exportPack(updated)
+            }.onFailure { error ->
+                syncingPackId = null
+                syncProgress = 0
+                snackbar.showSnackbar(error.message ?: "Folder sync failed")
+            }
+        }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val packId = pendingFolderPackId
+        pendingFolderPackId = null
+        if (result.resultCode != Activity.RESULT_OK || packId == null) return@rememberLauncherForActivityResult
+        val folderUri = result.data?.data ?: return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                folderUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        packs.firstOrNull { it.identifier == packId }?.let { performFolderSync(it, folderUri) }
+    }
+
+    fun chooseSyncFolder(pack: StickerPack) {
+        if (syncingPackId != null || isProcessing) return
+        pendingFolderPackId = pack.identifier
+        folderPicker.launch(
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                )
+            }
+        )
+    }
+
+    fun syncPack(pack: StickerPack) {
+        val linkedFolder = pack.sourceFolderUri?.let(Uri::parse)
+        if (linkedFolder == null) chooseSyncFolder(pack) else performFolderSync(pack, linkedFolder)
     }
 
     packToDelete?.let { pack ->
@@ -295,6 +364,7 @@ private fun StickerBatchApp() {
                 PackDetailsForm(
                     packName = packName,
                     publisher = publisher,
+                    nameAlreadyExists = existingNamedPack != null,
                     enabled = !isProcessing,
                     onPackNameChange = { packName = it.take(128) },
                     onPublisherChange = { publisher = it.take(128) }
@@ -313,6 +383,13 @@ private fun StickerBatchApp() {
                             }
                             packName.isBlank() -> scope.launch { snackbar.showSnackbar("Enter a pack name") }
                             publisher.isBlank() -> scope.launch { snackbar.showSnackbar("Enter a creator name") }
+                            existingNamedPack != null -> scope.launch {
+                                val result = snackbar.showSnackbar(
+                                    message = "\"${existingNamedPack.name}\" already exists",
+                                    actionLabel = "Add existing"
+                                )
+                                if (result == SnackbarResult.ActionPerformed) exportPack(existingNamedPack)
+                            }
                             else -> scope.launch {
                                 isProcessing = true
                                 progress = 0
@@ -325,7 +402,7 @@ private fun StickerBatchApp() {
                                     selectedUris = emptyList()
                                     packName = ""
                                     progress = 0
-                                    snackbar.showSnackbar("Pack ready — tap Add to WhatsApp")
+                                    snackbar.showSnackbar("Named pack published — opening WhatsApp")
                                     exportPack(pack)
                                 }.onFailure { error ->
                                     snackbar.showSnackbar(error.message ?: "Conversion failed")
@@ -345,6 +422,11 @@ private fun StickerBatchApp() {
                         pack = pack,
                         trayPath = repository.packDirectory(pack.identifier).resolve(pack.trayImageFile),
                         onAdd = { exportPack(pack) },
+                        onSync = { syncPack(pack) },
+                        onChooseFolder = { chooseSyncFolder(pack) },
+                        syncing = syncingPackId == pack.identifier,
+                        syncProgress = syncProgress,
+                        actionsEnabled = syncingPackId == null && !isProcessing,
                         onDelete = { packToDelete = pack }
                     )
                 }
@@ -470,6 +552,7 @@ private fun SelectionPanel(uris: List<Uri>, onPick: () -> Unit, onRemove: (Uri) 
 private fun PackDetailsForm(
     packName: String,
     publisher: String,
+    nameAlreadyExists: Boolean,
     enabled: Boolean,
     onPackNameChange: (String) -> Unit,
     onPublisherChange: (String) -> Unit
@@ -482,8 +565,14 @@ private fun PackDetailsForm(
                 modifier = Modifier.fillMaxWidth(),
                 enabled = enabled,
                 singleLine = true,
+                isError = nameAlreadyExists,
                 label = { Text("Pack name") },
                 placeholder = { Text("Weekend reactions") },
+                supportingText = if (nameAlreadyExists) {
+                    { Text("A pack with this name already exists") }
+                } else {
+                    null
+                },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 shape = RoundedCornerShape(14.dp)
             )
@@ -530,7 +619,7 @@ private fun ConversionCard(
                 } else {
                     Icon(Icons.Default.AutoAwesome, null)
                     Spacer(Modifier.width(9.dp))
-                    Text("Convert $selectedCount images", fontWeight = FontWeight.Bold)
+                    Text("Publish $selectedCount images", fontWeight = FontWeight.Bold)
                 }
             }
             AnimatedVisibility(processing) {
@@ -561,31 +650,77 @@ private fun SavedPackCard(
     pack: StickerPack,
     trayPath: Any,
     onAdd: () -> Unit,
+    onSync: () -> Unit,
+    onChooseFolder: () -> Unit,
+    syncing: Boolean,
+    syncProgress: Int,
+    actionsEnabled: Boolean,
     onDelete: () -> Unit
 ) {
     Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(
-                model = trayPath,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.size(70.dp).clip(RoundedCornerShape(16.dp)).background(Mist)
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(pack.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${pack.stickers.size} stickers · ${pack.publisher}", color = MaterialTheme.colorScheme.secondary, maxLines = 1)
-                Text(
-                    DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(pack.createdAt)),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.75f)
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(
+                    model = trayPath,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.size(70.dp).clip(RoundedCornerShape(16.dp)).background(Mist)
                 )
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(pack.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${pack.stickers.size} stickers · ${pack.publisher}", color = MaterialTheme.colorScheme.secondary, maxLines = 1)
+                    Text(
+                        if (pack.sourceFolderUri == null) {
+                            DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(pack.createdAt))
+                        } else {
+                            "Synced ${DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(pack.imageDataVersion.toLongOrNull() ?: pack.createdAt))}"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.75f)
+                    )
+                }
+                IconButton(onClick = onDelete, enabled = actionsEnabled) {
+                    Icon(Icons.Default.DeleteOutline, "Delete pack")
+                }
             }
-            IconButton(onClick = onDelete) { Icon(Icons.Default.DeleteOutline, "Delete pack") }
-            FilledTonalButton(onClick = onAdd, contentPadding = PaddingValues(horizontal = 13.dp)) {
-                Icon(Icons.AutoMirrored.Filled.Send, null, modifier = Modifier.size(17.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Add")
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = onSync,
+                    enabled = actionsEnabled,
+                    contentPadding = PaddingValues(horizontal = 13.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (syncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(17.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(7.dp))
+                        Text("Syncing $syncProgress")
+                    } else {
+                        Icon(
+                            if (pack.sourceFolderUri == null) Icons.Default.FolderOpen else Icons.Default.Sync,
+                            null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(if (pack.sourceFolderUri == null) "Link folder" else "Sync folder")
+                    }
+                }
+                if (pack.sourceFolderUri != null) {
+                    IconButton(onClick = onChooseFolder, enabled = actionsEnabled) {
+                        Icon(Icons.Default.FolderOpen, "Choose a different sync folder")
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onAdd,
+                    enabled = actionsEnabled,
+                    contentPadding = PaddingValues(horizontal = 13.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add")
+                }
             }
         }
     }

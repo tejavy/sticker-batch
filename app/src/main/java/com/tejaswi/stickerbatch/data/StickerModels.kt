@@ -13,5 +13,6 @@ data class StickerPack(
     val trayImageFile: String,
     val imageDataVersion: String,
     val createdAt: Long,
+    val sourceFolderUri: String? = null,
     val stickers: List<StickerItem>
 )

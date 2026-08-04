@@ -32,46 +32,107 @@ class StickerProcessor(
         require(sourceUris.size in MIN_STICKERS..MAX_STICKERS) {
             "Choose between $MIN_STICKERS and $MAX_STICKERS images"
         }
-        require(name.isNotBlank()) { "Enter a pack name" }
-        require(publisher.isNotBlank()) { "Enter a creator name" }
+        val safeName = name.trim().take(128)
+        val safePublisher = publisher.trim().take(128)
+        require(safeName.isNotBlank()) { "Enter a pack name" }
+        require(safePublisher.isNotBlank()) { "Enter a creator name" }
+        if (repository.findPackByName(safeName) != null) throw DuplicatePackNameException(safeName)
 
         val identifier = "pack_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().take(8)}"
         val directory = repository.packDirectory(identifier)
         check(directory.mkdirs()) { "Could not create storage for this pack" }
 
         try {
-            val items = sourceUris.mapIndexed { index, uri ->
-                val decoded = decodeBitmap(uri)
-                    ?: error("Image ${index + 1} could not be opened")
-                val sticker = renderSticker(decoded)
-                if (sticker !== decoded) decoded.recycle()
+            val items = convertSources(sourceUris, directory, onProgress)
 
-                val fileName = "sticker_${(index + 1).toString().padStart(2, '0')}.webp"
-                val bytes = compressSticker(sticker)
-                File(directory, fileName).writeBytes(bytes)
-
-                if (index == 0) writeTrayIcon(sticker, File(directory, TRAY_FILE))
-                sticker.recycle()
-                onProgress(index + 1, sourceUris.size)
-
-                StickerItem(
-                    fileName = fileName,
-                    accessibilityText = "Custom sticker ${index + 1}"
-                )
-            }
-
-            StickerPack(
+            val pack = StickerPack(
                 identifier = identifier,
-                name = name.trim().take(128),
-                publisher = publisher.trim().take(128),
+                name = safeName,
+                publisher = safePublisher,
                 trayImageFile = TRAY_FILE,
                 imageDataVersion = System.currentTimeMillis().toString(),
                 createdAt = System.currentTimeMillis(),
                 stickers = items
-            ).also(repository::savePack)
+            )
+            if (!repository.savePackIfNameAvailable(pack)) throw DuplicatePackNameException(safeName)
+            pack
         } catch (error: Throwable) {
             directory.deleteRecursively()
             throw error
+        }
+    }
+
+    suspend fun syncPackFromFolder(
+        pack: StickerPack,
+        folderUri: Uri,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): StickerPack = withContext(Dispatchers.IO) {
+        val current = repository.loadPacks().firstOrNull { it.identifier == pack.identifier }
+            ?: error("This sticker pack no longer exists")
+        val folderImages = FolderImageSource(context).read(folderUri)
+        require(folderImages.size >= MIN_STICKERS) {
+            "The folder needs at least $MIN_STICKERS images"
+        }
+        require(folderImages.size <= MAX_STICKERS) {
+            "The folder contains ${folderImages.size} images; WhatsApp allows at most $MAX_STICKERS"
+        }
+
+        val currentDirectory = repository.packDirectory(current.identifier)
+        val suffix = UUID.randomUUID().toString().take(8)
+        val stagedDirectory = repository.packDirectory("${current.identifier}_sync_$suffix")
+        val backupDirectory = repository.packDirectory("${current.identifier}_backup_$suffix")
+        check(stagedDirectory.mkdirs()) { "Could not prepare the folder sync" }
+
+        var oldPackMoved = false
+        var newPackMoved = false
+        try {
+            val items = convertSources(folderImages.map { it.uri }, stagedDirectory, onProgress)
+            val previousVersion = current.imageDataVersion.toLongOrNull() ?: 0L
+            val updated = current.copy(
+                imageDataVersion = max(System.currentTimeMillis(), previousVersion + 1).toString(),
+                sourceFolderUri = folderUri.toString(),
+                stickers = items
+            )
+
+            check(currentDirectory.renameTo(backupDirectory)) { "Could not stage the existing pack" }
+            oldPackMoved = true
+            check(stagedDirectory.renameTo(currentDirectory)) { "Could not activate the synced pack" }
+            newPackMoved = true
+            check(repository.savePackIfNameAvailable(updated)) { "Another pack now uses this name" }
+            backupDirectory.deleteRecursively()
+            updated
+        } catch (error: Throwable) {
+            if (newPackMoved && currentDirectory.exists()) currentDirectory.deleteRecursively()
+            if (oldPackMoved && backupDirectory.exists()) backupDirectory.renameTo(currentDirectory)
+            if (stagedDirectory.exists()) stagedDirectory.deleteRecursively()
+            throw error
+        }
+    }
+
+    private fun convertSources(
+        sourceUris: List<Uri>,
+        directory: File,
+        onProgress: (completed: Int, total: Int) -> Unit
+    ): List<StickerItem> = sourceUris.mapIndexed { index, uri ->
+        val decoded = decodeBitmap(uri)
+            ?: error("Image ${index + 1} could not be opened")
+        val sticker = renderSticker(decoded)
+        if (sticker !== decoded) decoded.recycle()
+
+        try {
+            val fileName = "sticker_${(index + 1).toString().padStart(2, '0')}.webp"
+            val bytes = compressSticker(sticker)
+            File(directory, fileName).writeBytes(bytes)
+
+            if (index == 0) writeTrayIcon(sticker, File(directory, TRAY_FILE))
+            onProgress(index + 1, sourceUris.size)
+
+            StickerItem(
+                fileName = fileName,
+                accessibilityText = "Custom sticker ${index + 1}"
+            )
+        } finally {
+            sticker.recycle()
         }
     }
 

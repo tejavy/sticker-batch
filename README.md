@@ -9,6 +9,8 @@ A private, local-first Android app that converts 3–30 images at once into a Wh
 - Creates a 96 × 96 PNG tray icon under 50 KB.
 - Re-renders from pixels and then removes all non-image WebP chunks and all ancillary PNG chunks. Saved images contain no EXIF, GPS, XMP, ICC profile, comment, camera, or timestamp metadata.
 - Stores created packs privately in the app's internal storage.
+- Publishes packs under a unique, user-supplied name. Name matching ignores case and repeated whitespace, preventing accidental duplicate packs.
+- Links an existing pack to a folder and resyncs its images in filename order while preserving the pack identifier. Folder updates are staged and rolled back if any image fails.
 - Exposes the protected content-provider API WhatsApp expects and launches its add-pack flow.
 - Supports both WhatsApp and WhatsApp Business when either app handles the official add-pack intent.
 
@@ -33,3 +35,14 @@ No storage permission is needed. The system picker grants access only to the fil
 ```
 
 The metadata tests inject EXIF/XMP/ICC/text chunks into WebP and PNG containers and verify that the scrubber removes them while preserving the image chunks.
+
+## Release signing
+
+Release builds require these environment variables and fail closed when any are missing:
+
+- `STICKER_BATCH_KEYSTORE_PATH`
+- `STICKER_BATCH_STORE_PASSWORD`
+- `STICKER_BATCH_KEY_ALIAS`
+- `STICKER_BATCH_KEY_PASSWORD`
+
+The signing keystore and credentials must remain outside Git. Build a signed release with `./gradlew assembleRelease`, then verify it with Android SDK Build Tools `apksigner verify --verbose --print-certs` before publishing.

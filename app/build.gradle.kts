@@ -4,6 +4,25 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val releaseKeystorePath = providers.environmentVariable("STICKER_BATCH_KEYSTORE_PATH").orNull
+val releaseStorePassword = providers.environmentVariable("STICKER_BATCH_STORE_PASSWORD").orNull
+val releaseKeyAlias = providers.environmentVariable("STICKER_BATCH_KEY_ALIAS").orNull
+val releaseKeyPassword = providers.environmentVariable("STICKER_BATCH_KEY_PASSWORD").orNull
+val hasReleaseSigning = listOf(
+    releaseKeystorePath,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword
+).all { !it.isNullOrBlank() }
+
+if (gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }) {
+    check(hasReleaseSigning) {
+        "Release signing requires the STICKER_BATCH_KEYSTORE_PATH, " +
+            "STICKER_BATCH_STORE_PASSWORD, STICKER_BATCH_KEY_ALIAS, and " +
+            "STICKER_BATCH_KEY_PASSWORD environment variables."
+    }
+}
+
 android {
     namespace = "com.tejaswi.stickerbatch"
     compileSdk = 35
@@ -12,15 +31,31 @@ android {
         applicationId = "com.tejaswi.stickerbatch"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(requireNotNull(releaseKeystorePath))
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

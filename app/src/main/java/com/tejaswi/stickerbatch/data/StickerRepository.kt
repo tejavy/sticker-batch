@@ -23,10 +23,23 @@ class StickerRepository(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun savePack(pack: StickerPack) = synchronized(LOCK) {
-        val current = loadPacks().filterNot { it.identifier == pack.identifier }
-        writeIndex(listOf(pack) + current)
-        notifyPackChanged(pack.identifier)
+    fun findPackByName(name: String): StickerPack? = synchronized(LOCK) {
+        val canonicalName = PackNames.canonical(name)
+        if (canonicalName.isEmpty()) return@synchronized null
+        loadPacks().firstOrNull { PackNames.canonical(it.name) == canonicalName }
+    }
+
+    fun savePackIfNameAvailable(pack: StickerPack): Boolean = synchronized(LOCK) {
+        val current = loadPacks()
+        val duplicate = current.any {
+            it.identifier != pack.identifier && PackNames.match(it.name, pack.name)
+        }
+        if (duplicate) return@synchronized false
+
+        val withoutSameIdentifier = current.filterNot { it.identifier == pack.identifier }
+        writeIndex(listOf(pack) + withoutSameIdentifier)
+        runCatching { notifyPackChanged(pack.identifier) }
+        true
     }
 
     fun removePack(identifier: String): Boolean = synchronized(LOCK) {
@@ -70,6 +83,10 @@ class StickerRepository(private val context: Context) {
             base.buildUpon().appendPath("metadata").appendPath(identifier).build(),
             null
         )
+        context.contentResolver.notifyChange(
+            base.buildUpon().appendPath("stickers").appendPath(identifier).build(),
+            null
+        )
     }
 
     private fun StickerPack.toJson() = JSONObject()
@@ -79,6 +96,7 @@ class StickerRepository(private val context: Context) {
         .put("tray_image_file", trayImageFile)
         .put("image_data_version", imageDataVersion)
         .put("created_at", createdAt)
+        .put("source_folder_uri", sourceFolderUri)
         .put("stickers", JSONArray().apply {
             stickers.forEach { sticker ->
                 put(
@@ -115,6 +133,7 @@ class StickerRepository(private val context: Context) {
             trayImageFile = getString("tray_image_file"),
             imageDataVersion = optString("image_data_version", "1"),
             createdAt = optLong("created_at", 0L),
+            sourceFolderUri = optString("source_folder_uri").takeIf { it.isNotBlank() && it != "null" },
             stickers = stickers
         )
     }
