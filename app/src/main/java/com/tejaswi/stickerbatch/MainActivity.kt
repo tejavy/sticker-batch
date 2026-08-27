@@ -2,6 +2,7 @@ package com.tejaswi.stickerbatch
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -88,6 +89,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.tejaswi.stickerbatch.data.StickerPack
 import com.tejaswi.stickerbatch.data.PackNames
@@ -166,7 +168,54 @@ private fun StickerBatchApp() {
     var pendingFolderPackId by remember { mutableStateOf<String?>(null) }
     var syncingPackId by remember { mutableStateOf<String?>(null) }
     var syncProgress by remember { mutableIntStateOf(0) }
+    var sharingStickerUri by remember { mutableStateOf<String?>(null) }
     val existingNamedPack = packs.firstOrNull { PackNames.match(it.name, packName) }
+
+    fun sendStickerFile(sourceUri: Uri) {
+        if (isProcessing || syncingPackId != null || sharingStickerUri != null) {
+            scope.launch { snackbar.showSnackbar("Finish the current conversion first") }
+            return
+        }
+        scope.launch {
+            sharingStickerUri = sourceUri.toString()
+            runCatching {
+                val file = processor.createStandaloneSticker(sourceUri)
+                val sharedUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.sharefiles",
+                    file
+                )
+                val intents = listOf("com.whatsapp", "com.whatsapp.w4b").mapNotNull { packageName ->
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "image/webp"
+                        putExtra(Intent.EXTRA_STREAM, sharedUri)
+                        clipData = ClipData.newUri(context.contentResolver, "Sticker", sharedUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        setPackage(packageName)
+                    }.takeIf { it.resolveActivity(context.packageManager) != null }
+                }
+                if (intents.isEmpty()) throw ActivityNotFoundException("WhatsApp is not installed")
+
+                val launchIntent = if (intents.size == 1) {
+                    intents.first()
+                } else {
+                    Intent.createChooser(intents.first(), "Send sticker with WhatsApp").apply {
+                        putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray())
+                    }
+                }
+                context.startActivity(launchIntent)
+            }.onFailure { error ->
+                snackbar.showSnackbar(error.message ?: "The sticker could not be sent")
+            }
+            sharingStickerUri = null
+        }
+    }
+
+    val singleImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        uri?.let(::sendStickerFile)
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -235,7 +284,7 @@ private fun StickerBatchApp() {
     }
 
     fun performFolderSync(pack: StickerPack, folderUri: Uri) {
-        if (syncingPackId != null || isProcessing) return
+        if (syncingPackId != null || isProcessing || sharingStickerUri != null) return
         scope.launch {
             syncingPackId = pack.identifier
             syncProgress = 0
@@ -277,7 +326,7 @@ private fun StickerBatchApp() {
     }
 
     fun chooseSyncFolder(pack: StickerPack) {
-        if (syncingPackId != null || isProcessing) return
+        if (syncingPackId != null || isProcessing || sharingStickerUri != null) return
         pendingFolderPackId = pack.identifier
         folderPicker.launch(
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -338,7 +387,13 @@ private fun StickerBatchApp() {
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            item { HeroCard(onPick = ::pickImages) }
+            item {
+                HeroCard(
+                    onPick = ::pickImages,
+                    onSendOne = { singleImagePicker.launch("image/*") },
+                    sharing = sharingStickerUri != null
+                )
+            }
 
             item {
                 SectionHeader(
@@ -352,6 +407,8 @@ private fun StickerBatchApp() {
                 SelectionPanel(
                     uris = selectedUris,
                     onPick = ::pickImages,
+                    onSend = ::sendStickerFile,
+                    sharingUri = sharingStickerUri,
                     onRemove = { removed -> selectedUris = selectedUris.filterNot { it == removed } }
                 )
             }
@@ -390,6 +447,9 @@ private fun StickerBatchApp() {
                                 )
                                 if (result == SnackbarResult.ActionPerformed) exportPack(existingNamedPack)
                             }
+                            sharingStickerUri != null -> scope.launch {
+                                snackbar.showSnackbar("Finish sending the individual sticker first")
+                            }
                             else -> scope.launch {
                                 isProcessing = true
                                 progress = 0
@@ -426,7 +486,7 @@ private fun StickerBatchApp() {
                         onChooseFolder = { chooseSyncFolder(pack) },
                         syncing = syncingPackId == pack.identifier,
                         syncProgress = syncProgress,
-                        actionsEnabled = syncingPackId == null && !isProcessing,
+                        actionsEnabled = syncingPackId == null && !isProcessing && sharingStickerUri == null,
                         onDelete = { packToDelete = pack }
                     )
                 }
@@ -438,7 +498,11 @@ private fun StickerBatchApp() {
 }
 
 @Composable
-private fun HeroCard(onPick: () -> Unit) {
+private fun HeroCard(
+    onPick: () -> Unit,
+    onSendOne: () -> Unit,
+    sharing: Boolean
+) {
     Card(
         shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(containerColor = Forest)
@@ -455,10 +519,10 @@ private fun HeroCard(onPick: () -> Unit) {
                 )
             }
             Spacer(Modifier.height(20.dp))
-            Text("Turn a camera roll into a sticker pack.", color = Color.White, style = MaterialTheme.typography.headlineLarge)
+            Text("Make a pack—or send just one.", color = Color.White, style = MaterialTheme.typography.headlineLarge)
             Spacer(Modifier.height(10.dp))
             Text(
-                "Pick 3–30 images. Every file is resized to 512 × 512, compressed, and packaged for WhatsApp.",
+                "Every image is resized to 512 × 512, compressed, scrubbed of metadata, and prepared for WhatsApp.",
                 color = Color.White.copy(alpha = 0.74f),
                 style = MaterialTheme.typography.bodyMedium
             )
@@ -471,6 +535,25 @@ private fun HeroCard(onPick: () -> Unit) {
                 Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
                 Spacer(Modifier.width(9.dp))
                 Text("Select images", fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onSendOne,
+                enabled = !sharing,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 13.dp)
+            ) {
+                if (sharing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                } else {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
+                }
+                Spacer(Modifier.width(9.dp))
+                Text(if (sharing) "Preparing sticker…" else "Send one sticker", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -491,7 +574,13 @@ private fun SectionHeader(number: String, title: String, trailing: String? = nul
 }
 
 @Composable
-private fun SelectionPanel(uris: List<Uri>, onPick: () -> Unit, onRemove: (Uri) -> Unit) {
+private fun SelectionPanel(
+    uris: List<Uri>,
+    onPick: () -> Unit,
+    onSend: (Uri) -> Unit,
+    sharingUri: String?,
+    onRemove: (Uri) -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth().animateContentSize(),
         shape = RoundedCornerShape(22.dp),
@@ -534,6 +623,32 @@ private fun SelectionPanel(uris: List<Uri>, onPick: () -> Unit, onRemove: (Uri) 
                                     Icon(Icons.Default.Close, "Remove image", tint = Color.White, modifier = Modifier.size(16.dp))
                                 }
                             }
+                            Surface(
+                                shape = CircleShape,
+                                color = Lime,
+                                modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)
+                            ) {
+                                IconButton(
+                                    onClick = { onSend(uri) },
+                                    enabled = sharingUri == null,
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    if (sharingUri == uri.toString()) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Forest
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.Send,
+                                            "Send this image as a sticker",
+                                            tint = Forest,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -543,6 +658,12 @@ private fun SelectionPanel(uris: List<Uri>, onPick: () -> Unit, onRemove: (Uri) 
                     Spacer(Modifier.width(8.dp))
                     Text("Add more images")
                 }
+                Text(
+                    "Tap the arrow on any image to send it without adding it to the pack.",
+                    color = MaterialTheme.colorScheme.secondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
             }
         }
     }

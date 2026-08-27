@@ -5,6 +5,7 @@ A private, local-first Android app that converts 3–30 images at once into a Wh
 ## What it does
 
 - Picks multiple JPG, PNG, or WebP images with Android's system file picker.
+- Converts and securely shares an individual image with WhatsApp without saving it in a sticker pack.
 - Applies the source orientation, fits each image onto a transparent 512 × 512 canvas, and writes WebP files under 100 KB.
 - Creates a 96 × 96 PNG tray icon under 50 KB.
 - Re-renders from pixels and then removes all non-image WebP chunks and all ancillary PNG chunks. Saved images contain no EXIF, GPS, XMP, ICC profile, comment, camera, or timestamp metadata.
@@ -13,6 +14,8 @@ A private, local-first Android app that converts 3–30 images at once into a Wh
 - Links an existing pack to a folder and resyncs its images in filename order while preserving the pack identifier. Folder updates are staged and rolled back if any image fails.
 - Exposes the protected content-provider API WhatsApp expects and launches its add-pack flow.
 - Supports both WhatsApp and WhatsApp Business when either app handles the official add-pack intent.
+
+WhatsApp's documented third-party sticker import contract only accepts packs containing 3–30 stickers. The individual action therefore sends a compliant metadata-free WebP through Android's secure share interface; WhatsApp controls the final send/import experience for the installed app version.
 
 ## Build and run
 
