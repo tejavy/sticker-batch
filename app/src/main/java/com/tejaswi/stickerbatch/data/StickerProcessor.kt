@@ -23,29 +23,6 @@ class StickerProcessor(
     private val context: Context,
     private val repository: StickerRepository
 ) {
-    suspend fun createStandaloneSticker(sourceUri: Uri): File = withContext(Dispatchers.IO) {
-        val directory = File(context.cacheDir, SINGLE_STICKER_FOLDER).apply { mkdirs() }
-        val expirationTime = System.currentTimeMillis() - SINGLE_STICKER_CACHE_LIFETIME_MS
-        directory.listFiles()
-            ?.filter {
-                it.isFile &&
-                    it.name.startsWith(SINGLE_STICKER_PREFIX) &&
-                    it.lastModified() < expirationTime
-            }
-            ?.forEach { it.delete() }
-
-        val decoded = decodeBitmap(sourceUri) ?: error("This image could not be opened")
-        val sticker = renderSticker(decoded)
-        if (sticker !== decoded) decoded.recycle()
-        try {
-            File(directory, "$SINGLE_STICKER_PREFIX${System.currentTimeMillis()}.webp").also {
-                it.writeBytes(compressSticker(sticker))
-            }
-        } finally {
-            sticker.recycle()
-        }
-    }
-
     suspend fun createPack(
         sourceUris: List<Uri>,
         name: String,
@@ -131,6 +108,41 @@ class StickerProcessor(
             throw error
         }
     }
+
+    suspend fun appendStickerToPack(pack: StickerPack, sourceUri: Uri): StickerPack =
+        withContext(Dispatchers.IO) {
+            val current = repository.loadPacks().firstOrNull { it.identifier == pack.identifier }
+                ?: error("This sticker pack no longer exists")
+            require(current.stickers.size < MAX_STICKERS) {
+                "${current.name} already has WhatsApp's maximum of $MAX_STICKERS stickers"
+            }
+
+            val decoded = decodeBitmap(sourceUri) ?: error("This image could not be opened")
+            val sticker = renderSticker(decoded)
+            if (sticker !== decoded) decoded.recycle()
+            val fileName = "sticker_add_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.webp"
+            val destination = File(repository.packDirectory(current.identifier), fileName)
+            try {
+                destination.writeBytes(compressSticker(sticker))
+                val previousVersion = current.imageDataVersion.toLongOrNull() ?: 0L
+                val updated = current.copy(
+                    imageDataVersion = max(System.currentTimeMillis(), previousVersion + 1).toString(),
+                    stickers = current.stickers + StickerItem(
+                        fileName = fileName,
+                        accessibilityText = "Custom sticker ${current.stickers.size + 1}"
+                    )
+                )
+                check(repository.savePackIfNameAvailable(updated)) {
+                    "Another pack now uses this name"
+                }
+                updated
+            } catch (error: Throwable) {
+                destination.delete()
+                throw error
+            } finally {
+                sticker.recycle()
+            }
+        }
 
     private fun convertSources(
         sourceUris: List<Uri>,
@@ -276,8 +288,5 @@ class StickerProcessor(
         private const val MAX_STICKER_BYTES = 100 * 1024
         private const val MAX_TRAY_BYTES = 50 * 1024
         private const val TRAY_FILE = "tray.png"
-        private const val SINGLE_STICKER_FOLDER = "single_stickers"
-        private const val SINGLE_STICKER_PREFIX = "sticker_batch_"
-        private const val SINGLE_STICKER_CACHE_LIFETIME_MS = 24 * 60 * 60 * 1000L
     }
 }

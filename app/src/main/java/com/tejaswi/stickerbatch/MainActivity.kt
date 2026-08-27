@@ -2,7 +2,6 @@ package com.tejaswi.stickerbatch
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -24,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -89,7 +89,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.tejaswi.stickerbatch.data.StickerPack
 import com.tejaswi.stickerbatch.data.PackNames
@@ -168,53 +167,15 @@ private fun StickerBatchApp() {
     var pendingFolderPackId by remember { mutableStateOf<String?>(null) }
     var syncingPackId by remember { mutableStateOf<String?>(null) }
     var syncProgress by remember { mutableIntStateOf(0) }
-    var sharingStickerUri by remember { mutableStateOf<String?>(null) }
+    var pendingIndividualUri by remember { mutableStateOf<Uri?>(null) }
+    var addingStickerPackId by remember { mutableStateOf<String?>(null) }
+    var addingIndividualUri by remember { mutableStateOf<String?>(null) }
     val existingNamedPack = packs.firstOrNull { PackNames.match(it.name, packName) }
-
-    fun sendStickerFile(sourceUri: Uri) {
-        if (isProcessing || syncingPackId != null || sharingStickerUri != null) {
-            scope.launch { snackbar.showSnackbar("Finish the current conversion first") }
-            return
-        }
-        scope.launch {
-            sharingStickerUri = sourceUri.toString()
-            runCatching {
-                val file = processor.createStandaloneSticker(sourceUri)
-                val sharedUri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.sharefiles",
-                    file
-                )
-                val intents = listOf("com.whatsapp", "com.whatsapp.w4b").mapNotNull { packageName ->
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = "image/webp"
-                        putExtra(Intent.EXTRA_STREAM, sharedUri)
-                        clipData = ClipData.newUri(context.contentResolver, "Sticker", sharedUri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        setPackage(packageName)
-                    }.takeIf { it.resolveActivity(context.packageManager) != null }
-                }
-                if (intents.isEmpty()) throw ActivityNotFoundException("WhatsApp is not installed")
-
-                val launchIntent = if (intents.size == 1) {
-                    intents.first()
-                } else {
-                    Intent.createChooser(intents.first(), "Send sticker with WhatsApp").apply {
-                        putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray())
-                    }
-                }
-                context.startActivity(launchIntent)
-            }.onFailure { error ->
-                snackbar.showSnackbar(error.message ?: "The sticker could not be sent")
-            }
-            sharingStickerUri = null
-        }
-    }
 
     val singleImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
-        uri?.let(::sendStickerFile)
+        if (uri != null) pendingIndividualUri = uri
     }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -283,8 +244,35 @@ private fun StickerBatchApp() {
         }
     }
 
+    fun addOneSticker(pack: StickerPack, sourceUri: Uri) {
+        if (isProcessing || syncingPackId != null || addingStickerPackId != null) {
+            scope.launch { snackbar.showSnackbar("Finish the current pack operation first") }
+            return
+        }
+        pendingIndividualUri = null
+        scope.launch {
+            addingStickerPackId = pack.identifier
+            addingIndividualUri = sourceUri.toString()
+            runCatching {
+                processor.appendStickerToPack(pack, sourceUri)
+            }.onSuccess { updated ->
+                packs = repository.loadPacks()
+                Toast.makeText(
+                    context,
+                    "Sticker added to ${updated.name}. Confirm the update in WhatsApp.",
+                    Toast.LENGTH_LONG
+                ).show()
+                exportPack(updated)
+            }.onFailure { error ->
+                snackbar.showSnackbar(error.message ?: "The sticker could not be added")
+            }
+            addingStickerPackId = null
+            addingIndividualUri = null
+        }
+    }
+
     fun performFolderSync(pack: StickerPack, folderUri: Uri) {
-        if (syncingPackId != null || isProcessing || sharingStickerUri != null) return
+        if (syncingPackId != null || isProcessing || addingStickerPackId != null) return
         scope.launch {
             syncingPackId = pack.identifier
             syncProgress = 0
@@ -326,7 +314,7 @@ private fun StickerBatchApp() {
     }
 
     fun chooseSyncFolder(pack: StickerPack) {
-        if (syncingPackId != null || isProcessing || sharingStickerUri != null) return
+        if (syncingPackId != null || isProcessing || addingStickerPackId != null) return
         pendingFolderPackId = pack.identifier
         folderPicker.launch(
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -342,6 +330,57 @@ private fun StickerBatchApp() {
     fun syncPack(pack: StickerPack) {
         val linkedFolder = pack.sourceFolderUri?.let(Uri::parse)
         if (linkedFolder == null) chooseSyncFolder(pack) else performFolderSync(pack, linkedFolder)
+    }
+
+    pendingIndividualUri?.let { sourceUri ->
+        AlertDialog(
+            onDismissRequest = {
+                if (addingStickerPackId == null) pendingIndividualUri = null
+            },
+            title = { Text("Add one real sticker") },
+            text = {
+                if (packs.isEmpty()) {
+                    Text("WhatsApp only accepts third-party stickers through packs. Create a pack with at least 3 stickers first, then add individual stickers to it here.")
+                } else {
+                    Column {
+                        Text("Choose the pack WhatsApp should update with this sticker.")
+                        Spacer(Modifier.height(12.dp))
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(packs, key = { it.identifier }) { pack ->
+                                FilledTonalButton(
+                                    onClick = { addOneSticker(pack, sourceUri) },
+                                    enabled = addingStickerPackId == null && pack.stickers.size < StickerProcessor.MAX_STICKERS,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        if (pack.stickers.size >= StickerProcessor.MAX_STICKERS) {
+                                            "${pack.name} · full"
+                                        } else {
+                                            "${pack.name} · ${pack.stickers.size}/30"
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (packs.isEmpty()) {
+                    TextButton(onClick = { pendingIndividualUri = null }) { Text("Got it") }
+                }
+            },
+            dismissButton = {
+                if (packs.isNotEmpty()) {
+                    TextButton(onClick = { pendingIndividualUri = null }) { Text("Cancel") }
+                }
+            }
+        )
     }
 
     packToDelete?.let { pack ->
@@ -390,8 +429,8 @@ private fun StickerBatchApp() {
             item {
                 HeroCard(
                     onPick = ::pickImages,
-                    onSendOne = { singleImagePicker.launch("image/*") },
-                    sharing = sharingStickerUri != null
+                    onAddOne = { singleImagePicker.launch("image/*") },
+                    adding = addingStickerPackId != null
                 )
             }
 
@@ -407,8 +446,8 @@ private fun StickerBatchApp() {
                 SelectionPanel(
                     uris = selectedUris,
                     onPick = ::pickImages,
-                    onSend = ::sendStickerFile,
-                    sharingUri = sharingStickerUri,
+                    onAddOne = { pendingIndividualUri = it },
+                    addingUri = addingIndividualUri,
                     onRemove = { removed -> selectedUris = selectedUris.filterNot { it == removed } }
                 )
             }
@@ -447,8 +486,8 @@ private fun StickerBatchApp() {
                                 )
                                 if (result == SnackbarResult.ActionPerformed) exportPack(existingNamedPack)
                             }
-                            sharingStickerUri != null -> scope.launch {
-                                snackbar.showSnackbar("Finish sending the individual sticker first")
+                            addingStickerPackId != null -> scope.launch {
+                                snackbar.showSnackbar("Finish adding the individual sticker first")
                             }
                             else -> scope.launch {
                                 isProcessing = true
@@ -486,7 +525,7 @@ private fun StickerBatchApp() {
                         onChooseFolder = { chooseSyncFolder(pack) },
                         syncing = syncingPackId == pack.identifier,
                         syncProgress = syncProgress,
-                        actionsEnabled = syncingPackId == null && !isProcessing && sharingStickerUri == null,
+                        actionsEnabled = syncingPackId == null && !isProcessing && addingStickerPackId == null,
                         onDelete = { packToDelete = pack }
                     )
                 }
@@ -500,8 +539,8 @@ private fun StickerBatchApp() {
 @Composable
 private fun HeroCard(
     onPick: () -> Unit,
-    onSendOne: () -> Unit,
-    sharing: Boolean
+    onAddOne: () -> Unit,
+    adding: Boolean
 ) {
     Card(
         shape = RoundedCornerShape(28.dp),
@@ -538,12 +577,12 @@ private fun HeroCard(
             }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(
-                onClick = onSendOne,
-                enabled = !sharing,
+                onClick = onAddOne,
+                enabled = !adding,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 13.dp)
             ) {
-                if (sharing) {
+                if (adding) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
@@ -553,7 +592,7 @@ private fun HeroCard(
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
                 }
                 Spacer(Modifier.width(9.dp))
-                Text(if (sharing) "Preparing sticker…" else "Send one sticker", fontWeight = FontWeight.Bold)
+                Text(if (adding) "Adding sticker…" else "Add one sticker", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -577,8 +616,8 @@ private fun SectionHeader(number: String, title: String, trailing: String? = nul
 private fun SelectionPanel(
     uris: List<Uri>,
     onPick: () -> Unit,
-    onSend: (Uri) -> Unit,
-    sharingUri: String?,
+    onAddOne: (Uri) -> Unit,
+    addingUri: String?,
     onRemove: (Uri) -> Unit
 ) {
     Card(
@@ -629,11 +668,11 @@ private fun SelectionPanel(
                                 modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)
                             ) {
                                 IconButton(
-                                    onClick = { onSend(uri) },
-                                    enabled = sharingUri == null,
+                                    onClick = { onAddOne(uri) },
+                                    enabled = addingUri == null,
                                     modifier = Modifier.size(32.dp)
                                 ) {
-                                    if (sharingUri == uri.toString()) {
+                                    if (addingUri == uri.toString()) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(16.dp),
                                             strokeWidth = 2.dp,
@@ -642,7 +681,7 @@ private fun SelectionPanel(
                                     } else {
                                         Icon(
                                             Icons.AutoMirrored.Filled.Send,
-                                            "Send this image as a sticker",
+                                            "Add this image to an existing sticker pack",
                                             tint = Forest,
                                             modifier = Modifier.size(17.dp)
                                         )
@@ -659,7 +698,7 @@ private fun SelectionPanel(
                     Text("Add more images")
                 }
                 Text(
-                    "Tap the arrow on any image to send it without adding it to the pack.",
+                    "Tap the arrow on any image to add only that sticker to an existing pack.",
                     color = MaterialTheme.colorScheme.secondary,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 16.dp)
